@@ -175,6 +175,20 @@ export class WhatsAppClient extends TypedEventEmitter<WhatsAppClientEvents> {
         return sent ?? null;
     }
 
+    /**
+     * Consulta activamente al servidor de WhatsApp si un número existe, devolviendo su
+     * jid (lid) si tiene cuenta. A diferencia de `lid-mapping.update` (pasivo, requiere
+     * intercambio de mensajes previo), esto resuelve el lid de un contacto nuevo al instante.
+     */
+    async checkOnWhatsApp(phoneJid: string): Promise<string | null> {
+        if (!this.socket || this.status !== ConnectionStatus.OPEN) {
+            throw new Error(`No conectado a WhatsApp (estado: ${this.status})`);
+        }
+        const results = await this.socket.onWhatsApp(phoneJid);
+        const match = results?.find((r) => r.exists);
+        return match ? jidNormalizedUser(match.jid) : null;
+    }
+
     /** Igual que sendText pero sin simular typing — para respuestas automáticas urgentes como el aviso post-rechazo de llamada. */
     private async sendTextDirect(jid: string, text: string): Promise<WAMessage | null> {
         if (!this.socket || this.status !== ConnectionStatus.OPEN) {
