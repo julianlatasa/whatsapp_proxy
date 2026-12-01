@@ -4,6 +4,7 @@ import makeWASocket, {
     type Contact,
     DisconnectReason,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     jidNormalizedUser,
     type LIDMapping,
     proto,
@@ -12,7 +13,8 @@ import makeWASocket, {
     type WAMessage,
     type WASocket,
 } from '@whiskeysockets/baileys';
-import { rm } from 'node:fs/promises';
+import { readdir, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import pino from 'pino';
 import { TypedEventEmitter } from '../events/typed-emitter.js';
 import type { CreateMessageInput, MessageStatus } from '../types/message.types.js';
@@ -80,6 +82,8 @@ const COMPOSING_DELAY_MS = 1_200;
 const KEEP_ALIVE_INTERVAL_MS = 30_000;
 /** Mínimo tiempo entre dos inicios de socket sin sesión abierta (cada uno puede disparar un QR nuevo); evita spamear al servidor de pedidos de QR y arriesgar un ban. */
 const MIN_QR_REQUEST_INTERVAL_MS = 30_000;
+/** Máximo que espera `forceLogout` a que el socket confirme el cierre; menor al timeout de 10s de core. */
+const LOGOUT_TIMEOUT_MS = 5_000;
 
 /** Mapea el ack numérico de WhatsApp a los estados que modelamos (sin `read`/`played`). */
 const ACK_STATUS_MAP: Partial<Record<proto.WebMessageInfo.Status, MessageStatus>> = {
@@ -107,6 +111,8 @@ export class WhatsAppClient extends TypedEventEmitter<WhatsAppClientEvents> {
     private status: ConnectionStatus = ConnectionStatus.IDLE;
     private lastQr: string | null = null;
     private lastQrRequestAt: number | null = null;
+    /** Se incrementa en cada inicio o desconexión; descarta los inicios de socket que quedaron viejos mientras esperaban. */
+    private socketGeneration = 0;
 
     constructor(options: WhatsAppClientOptions = {}) {
         super();
@@ -136,16 +142,36 @@ export class WhatsAppClient extends TypedEventEmitter<WhatsAppClientEvents> {
     }
 
     async disconnect(): Promise<void> {
-        this.socket?.end(undefined);
-        this.socket = null;
+        this.socketGeneration++;
+        this.reconnectScheduler.reset();
+        this.closeSocket();
         this.callRejectionHandler.clear();
         this.setStatus(ConnectionStatus.IDLE);
     }
 
     /** Cierra la sesión activa en WhatsApp. Dispara el mismo camino de limpieza que un logout forzado por el servidor (borra `authDir` y reconecta pidiendo un QR nuevo). */
     async forceLogout(): Promise<void> {
-        if (!this.socket) return;
-        await this.socket.logout().catch(() => undefined);
+        const socket = this.socket;
+        if (!socket || this.status !== ConnectionStatus.OPEN) {
+            throw new Error(`No se pudo cerrar la sesión: no conectado a WhatsApp (estado: ${this.status})`);
+        }
+
+        let onStatus: (status: ConnectionStatus) => void = () => undefined;
+        let timer: NodeJS.Timeout | undefined;
+        const loggedOut = new Promise<void>((resolve, reject) => {
+            onStatus = (status) => {
+                if (status === ConnectionStatus.LOGGED_OUT) resolve();
+            };
+            this.on('connection.update', onStatus);
+            timer = setTimeout(() => reject(new Error('Timeout esperando el cierre de sesión de WhatsApp')), LOGOUT_TIMEOUT_MS);
+        });
+
+        try {
+            await Promise.all([socket.logout(), loggedOut]);
+        } finally {
+            clearTimeout(timer);
+            this.off('connection.update', onStatus);
+        }
     }
 
     /** Cancela el backoff de reconexión pendiente y reinicia el socket para forzar un QR nuevo (sujeto al throttle de `MIN_QR_REQUEST_INTERVAL_MS`, ver `waitForQrThrottle`). No hace nada si ya hay una sesión abierta. */
@@ -154,7 +180,8 @@ export class WhatsAppClient extends TypedEventEmitter<WhatsAppClientEvents> {
         this.reconnectScheduler.reset();
         this.lastQr = null;
         this.setStatus(ConnectionStatus.CONNECTING);
-        await this.initSocket();
+        // Sin await: el throttle puede demorar hasta 30s y core corta la request a los 10s.
+        this.startSocket();
     }
 
     /**
@@ -223,6 +250,36 @@ export class WhatsAppClient extends TypedEventEmitter<WhatsAppClientEvents> {
         }
     }
 
+    /** Cierra el socket actual sin que su evento `close` dispare una reconexión. */
+    private closeSocket(): void {
+        const socket = this.socket;
+        if (!socket) return;
+        this.detachListeners();
+        this.socket = null;
+        void socket.end(undefined)?.catch((error: unknown) => console.warn('[WhatsAppClient] Error cerrando el socket anterior:', error));
+    }
+
+    /** Inicia un socket en segundo plano; si falla, reintenta con backoff. */
+    private startSocket(): void {
+        void this.initSocket().catch((error: unknown) => {
+            console.error('[WhatsAppClient] Error iniciando el socket:', error);
+            this.setStatus(ConnectionStatus.RECONNECTING);
+            this.reconnectScheduler.schedule(() => this.startSocket());
+        });
+    }
+
+    /** Borra las credenciales sin borrar `authDir`, que puede ser un volumen montado (borrar el punto de montaje falla). */
+    private async clearCredentials(): Promise<void> {
+        const entries = await readdir(this.authDir);
+        await Promise.all(entries.map((entry) => rm(join(this.authDir, entry), { recursive: true, force: true })));
+    }
+
+    private async restartAfterLogout(): Promise<void> {
+        await this.clearCredentials().catch((error: unknown) => console.error('[WhatsAppClient] Error borrando las credenciales:', error));
+        this.setStatus(ConnectionStatus.CONNECTING);
+        this.startSocket();
+    }
+
     /** Si el último intento de conexión pidió un QR, espera lo que falte hasta completar `MIN_QR_REQUEST_INTERVAL_MS` antes de abrir un socket nuevo (que podría disparar otro QR). */
     private async waitForQrThrottle(): Promise<void> {
         if (this.lastQrRequestAt == null) return;
@@ -236,11 +293,14 @@ export class WhatsAppClient extends TypedEventEmitter<WhatsAppClientEvents> {
     }
 
     private async initSocket(): Promise<void> {
-        this.detachListeners();
+        const generation = ++this.socketGeneration;
+        this.closeSocket();
         await this.waitForQrThrottle();
 
         const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
-        const { version } = await fetchLatestBaileysVersion();
+        const version = await this.resolveWaVersion();
+        // Mientras esperaba, otro pedido (refresh, reconexión, desconexión) dejó viejo a este.
+        if (generation !== this.socketGeneration) return;
 
         this.socket = makeWASocket({
             auth: state,
@@ -262,6 +322,14 @@ export class WhatsAppClient extends TypedEventEmitter<WhatsAppClientEvents> {
         );
     }
 
+    /** Usa la versión vigente publicada por web.whatsapp.com; si no se puede consultar, cae a la publicada por Baileys. Una versión vieja es rechazada con 405 antes de emitir el QR. */
+    private async resolveWaVersion() {
+        const live = await fetchLatestWaWebVersion();
+        const { version } = live.isLatest ? live : await fetchLatestBaileysVersion();
+        console.log(`[WhatsAppClient] Versión de WA Web: ${version.join('.')} (origen: ${live.isLatest ? 'web.whatsapp.com' : 'Baileys (fallback)'})`);
+        return version;
+    }
+
     private onConnectionUpdate(update: BaileysEventMap['connection.update']): void {
         const { connection, lastDisconnect, qr } = update;
 
@@ -276,18 +344,23 @@ export class WhatsAppClient extends TypedEventEmitter<WhatsAppClientEvents> {
             const statusCode = errorWithOutput?.output?.statusCode;
 
             if (statusCode === DisconnectReason.loggedOut) {
+                // Antes de borrar, para que un `creds.update` tardío no vuelva a escribir las credenciales.
+                this.detachListeners();
+                this.socket = null;
+                this.lastQr = null;
+                this.lastQrRequestAt = null;
+                this.reconnectScheduler.reset();
                 this.setStatus(ConnectionStatus.LOGGED_OUT);
-                void rm(this.authDir, { recursive: true, force: true }).then(() => {
-                    this.reconnectScheduler.reset();
-                    this.setStatus(ConnectionStatus.CONNECTING);
-                    return this.initSocket();
-                });
+                void this.restartAfterLogout();
                 return;
             }
 
+            console.warn(`[WhatsAppClient] Conexión cerrada (statusCode=${statusCode ?? 'desconocido'}).`);
             this.lastQr = null;
             this.setStatus(ConnectionStatus.RECONNECTING);
-            this.reconnectScheduler.schedule(() => void this.initSocket());
+            // Tras escanear el QR, WhatsApp pide reiniciar el socket de inmediato: no aplica el throttle.
+            if (statusCode === DisconnectReason.restartRequired) this.lastQrRequestAt = null;
+            this.reconnectScheduler.schedule(() => this.startSocket());
             return;
         }
 
